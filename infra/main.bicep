@@ -15,6 +15,9 @@ param location string = 'japaneast'
 @description('Existing Azure Container Registry name')
 param acrName string
 
+@description('Existing Azure Container Registry resource ID')
+param acrResourceId string
+
 @minValue(1000)
 @maxValue(10000)
 @description('Cosmos DB autoscale max throughput (RU/s)')
@@ -50,6 +53,10 @@ param enableIncrementalIndexing bool = false
 
 var abbrs = loadJsonContent('./abbreviations.json')
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+var acrResourceIdSegments = split(acrResourceId, '/')
+var acrSubscriptionId = acrResourceIdSegments[2]
+var acrResourceGroupName = acrResourceIdSegments[4]
+var acrRegistryName = acrResourceIdSegments[8]
 var tags = {
   'azd-env-name': environmentName
   project: 'graphrag-mcp'
@@ -176,6 +183,17 @@ module rbacAssignments 'modules/rbac.bicep' = {
     storageAccountId: storage.outputs.storageAccountId
     openAiId: openAi.outputs.openAiId
     aiSearchId: aiSearch.outputs.aiSearchId
+  }
+}
+
+module acrRbacAssignments 'modules/acr-rbac.bicep' = {
+  name: 'acr-rbac-assignments'
+  scope: resourceGroup(acrSubscriptionId, acrResourceGroupName)
+  params: {
+    managedIdentityPrincipalId: managedIdentity.outputs.managedIdentityPrincipalId
+    managedIdentityId: managedIdentity.outputs.managedIdentityId
+    acrResourceId: acrResourceId
+    acrRegistryName: acrRegistryName
   }
 }
 

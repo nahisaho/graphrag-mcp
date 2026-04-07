@@ -28,12 +28,48 @@ Cosmos DB をグラフストレージとして使用する Microsoft GraphRAG �
 ## 前提条件
 
 - Azure CLI (`az`) + Bicep CLI
-- Azure Container Registry (ACR) — 事前作成済み
+- Azure に対して `az login` 済み
+- デプロイ先サブスクリプションを `az account set --subscription <subscription-id>` で選択済み
+- Azure OpenAI を利用可能なリージョンと十分なクォータ
+- Azure Container Registry (ACR) — 既存利用または事前作成
 - Azure サブスクリプション（Owner または Contributor + User Access Administrator）
+
+初回セットアップ時は、少なくとも以下の Resource Provider を登録してください。
+
+```bash
+az provider register --namespace Microsoft.App
+az provider register --namespace Microsoft.OperationalInsights
+az provider register --namespace Microsoft.DocumentDB
+az provider register --namespace Microsoft.Search
+az provider register --namespace Microsoft.Storage
+az provider register --namespace Microsoft.KeyVault
+az provider register --namespace Microsoft.CognitiveServices
+az provider register --namespace Microsoft.ContainerRegistry
+```
+
+ACR を未作成の場合は、アプリ用リソースグループとは別でもよいので先に作成します。
+
+```bash
+az group create --name <acr-resource-group> --location japaneast
+
+az acr create \
+  --name <your-acr-name> \
+  --resource-group <acr-resource-group> \
+  --location japaneast \
+  --sku Basic
+```
 
 ## デプロイ手順
 
-### 1. Docker イメージのビルドとプッシュ
+### 1. ACR 情報の確認
+
+```bash
+az acr show --name <your-acr-name> --query "{id:id,loginServer:loginServer}" --output table
+```
+
+`deploy.sh` は ACR 名から `acrResourceId` を自動解決し、Managed Identity に `AcrPull` を割り当てます。
+
+### 2. Docker イメージのビルドとプッシュ
 
 ```bash
 az acr build \
@@ -43,7 +79,7 @@ az acr build \
   infra/docker/
 ```
 
-### 2. パラメータファイルの設定
+### 3. パラメータファイルの設定
 
 `infra/parameters/dev.bicepparam` の `acrName` を設定:
 
@@ -51,19 +87,62 @@ az acr build \
 param acrName = 'your-acr-name'
 ```
 
-### 3. デプロイ実行
+### 4. デプロイ実行
 
 ```bash
 # deploy.sh を使用
 ACR_NAME=your-acr-name ./infra/deploy.sh dev
 
 # または直接 az コマンド
+ACR_RESOURCE_ID=$(az acr show --name your-acr-name --query id --output tsv)
+
 az deployment sub create \
   --location japaneast \
   --template-file infra/main.bicep \
   --parameters infra/parameters/dev.bicepparam \
-  --parameters acrName=your-acr-name
+  --parameters acrName=your-acr-name \
+  --parameters acrResourceId="$ACR_RESOURCE_ID"
 ```
+
+### 5. デプロイ後の確認
+
+簡易確認は以下で実行できます。
+
+```bash
+chmod +x infra/verify-deployment.sh
+ACR_NAME=your-acr-name ./infra/verify-deployment.sh
+```
+
+`DEPLOYMENT_NAME` を変更した場合は `DEPLOYMENT_NAME=<name>` を付けて実行してください。
+
+スクリプトを使わずに個別確認する場合は次のコマンドを使用します。
+
+```bash
+RG_NAME=$(az deployment sub show \
+  --name main \
+  --query properties.outputs.resourceGroupName.value \
+  --output tsv)
+
+MCP_URL=$(az deployment sub show \
+  --name main \
+  --query properties.outputs.mcpServerUrl.value \
+  --output tsv)
+
+az resource list --resource-group "$RG_NAME" --output table
+az containerapp list --resource-group "$RG_NAME" --output table
+az containerapp job list --resource-group "$RG_NAME" --output table
+az containerapp show --resource-group "$RG_NAME" --name $(az containerapp list --resource-group "$RG_NAME" --query "[0].name" --output tsv) --query properties.configuration.ingress.fqdn --output tsv
+az storage container list --account-name $(az storage account list --resource-group "$RG_NAME" --query "[0].name" --output tsv) --auth-mode login --output table
+
+echo "$MCP_URL/mcp"
+```
+
+確認ポイント:
+
+- Container App が FQDN を持ち、`/mcp` エンドポイントに到達可能であること
+- Container Apps Job が作成済みであること
+- Storage Account に `input` と `output` コンテナーが存在すること
+- 初回デプロイ後、Managed Identity に ACR の `AcrPull` ロールが付与されていること
 
 ## パラメータ
 
@@ -72,6 +151,7 @@ az deployment sub create \
 | `environmentName` | string | — | 環境名 (dev/staging/prod) |
 | `location` | string | `japaneast` | Azure リージョン |
 | `acrName` | string | — | 既存 ACR 名 |
+| `acrResourceId` | string | — | 既存 ACR の Resource ID |
 | `cosmosDbMaxThroughput` | int | `4000` | Autoscale 最大 RU/s |
 | `openAiGptCapacity` | int | `80` | GPT-4o TPM (千単位) |
 | `openAiEmbeddingCapacity` | int | `120` | Embedding TPM (千単位) |
@@ -153,6 +233,101 @@ Azure にデプロイせずに、Cosmos DB エミュレーターを使ったロ�
 - **Vector Store**: LanceDB（ローカル、本番は Azure AI Search）
 - **Graph Store**: Cosmos DB エミュレーター（ローカル、本番は Azure Cosmos DB NoSQL）
 
+## MCP サーバー仕様
+
+MCP サーバーは Streamable HTTP で公開され、Container Apps 上では HTTPS、ローカル確認では Docker Compose 上の HTTP を使用します。
+
+### MCP ツール
+
+| ツール名 | 入力 | 説明 |
+|----------|------|------|
+| `local_search` | `query: string` | GraphRAG の local search を実行 |
+| `global_search` | `query: string` | GraphRAG の global search を実行 |
+| `drift_search` | `query: string` | GraphRAG の drift search を実行 |
+| `basic_search` | `query: string` | GraphRAG の basic search を実行 |
+| `file_upload` | `filename: string, content: string` | Blob Storage input コンテナーへ UTF-8 テキストをアップロード |
+| `file_delete` | `filename: string` | Blob Storage input コンテナーからファイルを削除 |
+| `file_list` | `prefix: string (optional)` | Blob Storage input コンテナー内のファイル一覧を取得 |
+
+### `file_list` の仕様
+
+- 対象: Blob Storage の `input` コンテナー
+- フィルター: `prefix` 指定時は一致パスのみ対象
+- 返却項目: `name`, `size`, `last_modified`
+- 並び順: ファイル名昇順
+- 一致なし: 空配列
+
+### 関連実装
+
+- MCP サーバー本体: [infra/docker/mcp_server/server.py](infra/docker/mcp_server/server.py)
+- Blob 操作: [infra/docker/mcp_server/blob_tools.py](infra/docker/mcp_server/blob_tools.py)
+- Container Apps 定義: [infra/modules/mcp-server.bicep](infra/modules/mcp-server.bicep)
+
+## MCP ローカル確認手順
+
+MCP のローカル確認では Azurite を Blob Storage 代替として使い、`file_list` の実疎通を確認します。
+
+### 前提条件
+
+- Docker / Docker Compose
+
+### 起動
+
+```bash
+docker compose -f docker-compose.e2e.yml up -d azurite mcp-server
+docker compose -f docker-compose.e2e.yml ps
+```
+
+`mcp-server` は `http://localhost:8000/mcp` を Streamable HTTP エンドポイントとして起動します。
+
+### 統合テスト実行
+
+```bash
+docker compose -f docker-compose.e2e.yml run --rm mcp-integration-test
+```
+
+この統合テストは以下を確認します。
+
+- Azurite の `input` コンテナーへテストファイルを投入
+- MCP クライアントから `file_list(prefix="docs/")` を呼び出し
+- `name`, `size`, `last_modified` を含む結果が名前順で返ることを検証
+
+### 停止
+
+```bash
+docker compose -f docker-compose.e2e.yml down -v
+```
+
+## 電子証明書の設定
+
+本構成では、証明書の扱いが本番系とローカル検証系で異なります。
+
+### MCP Server の HTTPS 証明書
+
+- Azure Container Apps 上の MCP Server は、標準の ingress を使って HTTPS で公開します
+- 既定の FQDN を利用する場合、TLS 終端は Azure Container Apps 側で処理されます
+- カスタムドメインを使う場合は、Container Apps 側に証明書をバインドする追加設定が必要です
+- 本リポジトリの Bicep は MCP Server のアプリ公開までを対象とし、カスタムドメイン証明書の登録までは自動化していません
+
+### ローカル MCP 確認時の証明書
+
+- ローカル確認用の `mcp-server` サービスは `http://localhost:8000/mcp` で起動します
+- ローカル確認では HTTPS やローカル証明書を使わず、HTTP で MCP のツール疎通のみを確認します
+- Blob Storage 代替の Azurite も HTTP で起動します
+
+### Cosmos DB Emulator の自己署名証明書
+
+- Cosmos DB Emulator は自己署名証明書を使用します
+- E2E テストでは Azure Cosmos SDK の通常検証では接続に失敗するため、GraphRAG 実行時のみ SSL 検証を無効化しています
+- この無効化は [testing/e2e/entrypoint-test.sh](testing/e2e/entrypoint-test.sh) 内のラッパースクリプトで行っており、本番構成には適用しません
+- 本番の Azure Cosmos DB では自己署名証明書は使用しないため、この回避設定は不要です
+
+### 運用上の注意
+
+- 本番では TLS 検証無効化を使用しないこと
+- カスタムドメインを MCP Server に割り当てる場合は、Container Apps の証明書登録とドメイン検証を別途実施すること
+- ローカル E2E の SSL 回避設定はテスト専用であり、アプリケーション本番イメージへ持ち込まないこと
+
 ## セキュリティ
 
 - 全リソース間通信: User-Assigned Managed Identity + Azure RBAC
@@ -165,3 +340,9 @@ Azure にデプロイせずに、Cosmos DB エミュレーターを使ったロ�
 - [REQ-GRMCP-001](docs/REQ-GRMCP-001.md) — 要件定義書 (v2.4 承認済み)
 - [DES-GRMCP-001](docs/DES-GRMCP-001.md) — 設計書 (v2.5 承認済み)
 - [PLAN-GRMCP-001](docs/PLAN-GRMCP-001.md) — 実装計画 (v2.2 承認済み)
+
+### MCP 関連仕様
+
+- [docs/REQ-GRMCP-001.md](docs/REQ-GRMCP-001.md) — REQ-GRMCP-012, REQ-GRMCP-016
+- [docs/DES-GRMCP-001.md](docs/DES-GRMCP-001.md) — §3.4 MCP Server
+- [docs/PLAN-GRMCP-001.md](docs/PLAN-GRMCP-001.md) — T-13, T-13a

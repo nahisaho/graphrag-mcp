@@ -35,6 +35,13 @@ echo " Location:    ${LOCATION}"
 echo " ACR:         ${ACR_NAME}"
 echo "========================================"
 
+ACR_RESOURCE_ID="$(az acr show --name "${ACR_NAME}" --query id --output tsv)"
+
+if [[ -z "${ACR_RESOURCE_ID}" ]]; then
+  echo "ERROR: Failed to resolve ACR resource ID for ${ACR_NAME}."
+  exit 1
+fi
+
 # Step 1: Build and push Docker image to ACR
 echo ""
 echo "[Step 1/2] Building Docker image and pushing to ACR..."
@@ -51,7 +58,8 @@ az deployment sub create \
   --location "${LOCATION}" \
   --template-file "${INFRA_DIR}/main.bicep" \
   --parameters "${PARAM_FILE}" \
-  --parameters acrName="${ACR_NAME}"
+  --parameters acrName="${ACR_NAME}" \
+  --parameters acrResourceId="${ACR_RESOURCE_ID}"
 
 echo ""
 echo "========================================"

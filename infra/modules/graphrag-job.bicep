@@ -55,6 +55,7 @@ param aiSearchEndpoint string
 param enableIncrementalIndexing bool = false
 
 var abbrs = loadJsonContent('../abbreviations.json')
+var registryServer = first(split(graphragImage, '/'))
 
 resource graphragJob 'Microsoft.App/jobs@2024-03-01' = {
   name: '${abbrs.azureContainerAppsJob}-graphrag-${resourceToken}'
@@ -70,6 +71,12 @@ resource graphragJob 'Microsoft.App/jobs@2024-03-01' = {
     environmentId: containerAppsEnvId
     configuration: {
       triggerType: 'Schedule'
+      registries: [
+        {
+          server: registryServer
+          identity: managedIdentityId
+        }
+      ]
       scheduleTriggerConfig: {
         cronExpression: cronSchedule
         parallelism: 1

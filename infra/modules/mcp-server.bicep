@@ -43,6 +43,7 @@ param storageAccountBlobUrl string
 param aiSearchEndpoint string
 
 var abbrs = loadJsonContent('../abbreviations.json')
+var registryServer = first(split(graphragImage, '/'))
 
 resource mcpServer 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${abbrs.azureContainerApp}-mcp-${resourceToken}'
@@ -58,6 +59,12 @@ resource mcpServer 'Microsoft.App/containerApps@2024-03-01' = {
     environmentId: containerAppsEnvId
     configuration: {
       activeRevisionsMode: 'Single'
+      registries: [
+        {
+          server: registryServer
+          identity: managedIdentityId
+        }
+      ]
       ingress: {
         external: true
         targetPort: 443
