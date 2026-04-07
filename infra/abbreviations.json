@@ -1,0 +1,14 @@
+{
+  "azureContainerAppsEnvironment": "cae",
+  "azureContainerAppsJob": "caj",
+  "azureContainerApp": "ca",
+  "azureCosmosDBAccount": "cosmos",
+  "azureOpenAIAccount": "oai",
+  "azureSearchService": "srch",
+  "azureStorageAccount": "st",
+  "azureKeyVault": "kv",
+  "azureLogAnalyticsWorkspace": "log",
+  "azureManagedIdentity": "id",
+  "azureVirtualNetwork": "vnet",
+  "azureResourceGroup": "rg"
+}

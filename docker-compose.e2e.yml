@@ -1,0 +1,143 @@
+# ============================================================================
+# docker-compose.e2e.yml
+# Cosmos DB Emulator + GraphRAG ローカル E2E テスト環境
+# ============================================================================
+#
+# テスト範囲:
+#   ✅ Docker イメージビルド
+#   ✅ entrypoint.sh → settings.yml 生成
+#   ✅ Cosmos DB エミュレーター接続 + DB/コンテナ作成
+#   ✅ GraphRAG indexing (OpenAI gpt-4o-mini + text-embedding-3-small)
+#   ✅ Cosmos DB へのグラフデータ書き込み検証
+#   ❌ Azure OpenAI (本番用、テストでは通常 OpenAI を使用)
+#   ❌ AI Search (LanceDB で代替)
+#   ❌ Private Endpoint / VNet
+#
+# 使い方:
+#   # ユニットテスト (Cosmos DB 接続/CRUD のみ)
+#   docker compose -f docker-compose.e2e.yml up --build e2e-test
+#
+#   # フル E2E (GraphRAG indexing → Cosmos DB)
+#   OPENAI_API_KEY=sk-... docker compose -f docker-compose.e2e.yml up --build graphrag-indexing
+#
+#   # ランナースクリプト経由
+#   ./testing/e2e/run-e2e.sh          # ユニットテストのみ
+#   ./testing/e2e/run-e2e.sh --full   # GraphRAG indexing 含むフル E2E
+
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    container_name: azurite-storage
+    command: azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --skipApiVersionCheck
+    ports:
+      - "10000:10000"
+
+  cosmosdb:
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest
+    container_name: cosmosdb-emulator
+    ports:
+      - "8081:8081"
+      - "10250-10255:10250-10255"
+    environment:
+      - AZURE_COSMOS_EMULATOR_PARTITION_COUNT=10
+      - AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE=false
+    volumes:
+      - cosmos-data:/tmp/cosmos/appdata
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk https://localhost:8081/_explorer/emulator.pem || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  e2e-test:
+    build:
+      context: ./testing/e2e
+      dockerfile: Dockerfile.test
+    container_name: graphrag-e2e-test
+    depends_on:
+      cosmosdb:
+        condition: service_healthy
+    environment:
+      - COSMOS_CONNECTION_STRING=AccountEndpoint=https://cosmosdb:8081/;AccountKey=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==;
+      - COSMOS_ENDPOINT=https://cosmosdb:8081/
+      - COSMOS_KEY=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+      - AZURE_CLIENT_ID=00000000-0000-0000-0000-000000000000
+      - AZURE_OPENAI_ENDPOINT=https://dummy-openai.openai.azure.com/
+      - AZURE_OPENAI_GPT_DEPLOYMENT=gpt-4o
+      - AZURE_OPENAI_EMBEDDING_DEPLOYMENT=text-embedding-3-large
+      - AZURE_STORAGE_ACCOUNT_URL=https://dummystorage.blob.core.windows.net
+      - AI_SEARCH_ENDPOINT=https://dummy-search.search.windows.net
+      - ENABLE_INCREMENTAL_INDEXING=false
+    volumes:
+      - ./infra/docker/entrypoint.sh:/workspace/entrypoint.sh:ro
+      - ./testing/e2e/tests:/workspace/tests:ro
+
+  graphrag-indexing:
+    build:
+      context: ./testing/e2e
+      dockerfile: Dockerfile.graphrag
+    container_name: graphrag-indexing-test
+    depends_on:
+      cosmosdb:
+        condition: service_healthy
+    environment:
+      - GRAPHRAG_API_KEY=${OPENAI_API_KEY}
+      - COSMOS_CONNECTION_STRING=AccountEndpoint=https://cosmosdb:8081/;AccountKey=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==;
+      - NODE_TLS_REJECT_UNAUTHORIZED=0
+    volumes:
+      - ./testing/e2e/input:/workspace/input:ro
+      - graphrag-cache:/workspace/cache
+      - graphrag-lancedb:/workspace/lancedb
+
+  verify-indexing:
+    build:
+      context: ./testing/e2e
+      dockerfile: Dockerfile.test
+    container_name: graphrag-verify-indexing
+    depends_on:
+      graphrag-indexing:
+        condition: service_completed_successfully
+    environment:
+      - COSMOS_ENDPOINT=https://cosmosdb:8081/
+      - COSMOS_KEY=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==
+    entrypoint: ["python3", "/workspace/tests/test_indexing_results.py"]
+    volumes:
+      - ./testing/e2e/tests:/workspace/tests:ro
+
+  mcp-server:
+    build:
+      context: ./infra/docker
+      dockerfile: Dockerfile
+    container_name: graphrag-mcp-server-test
+    depends_on:
+      azurite:
+        condition: service_started
+    entrypoint: ["python", "-m", "mcp_server.server"]
+    environment:
+      - MCP_SERVER_HOST=0.0.0.0
+      - MCP_SERVER_PORT=8000
+      - MCP_STREAMABLE_HTTP_PATH=/mcp
+      - AZURE_STORAGE_INPUT_CONTAINER_NAME=input
+      - AZURE_STORAGE_ACCOUNT_URL=http://azurite:10000/devstoreaccount1
+      - AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+
+  mcp-integration-test:
+    build:
+      context: ./testing/e2e
+      dockerfile: Dockerfile.test
+    container_name: graphrag-mcp-integration-test
+    depends_on:
+      mcp-server:
+        condition: service_started
+    environment:
+      - MCP_SERVER_URL=http://mcp-server:8000/mcp
+      - AZURITE_CONNECTION_STRING=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+    entrypoint: ["python3", "/workspace/tests/test_mcp_file_list.py"]
+    volumes:
+      - ./testing/e2e/tests:/workspace/tests:ro
+
+volumes:
+  cosmos-data:
+  graphrag-cache:
+  graphrag-lancedb:
